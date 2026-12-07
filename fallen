@@ -1,0 +1,146 @@
+import random
+import re
+import time
+import cv2
+import mss
+import numpy as np
+from pynput import keyboard
+from pynput.mouse import Button, Controller
+from rapidocr_onnxruntime import RapidOCR
+
+# Replace these 3 boxes with the actual screen coordinates of Card 1, Card 2, and Card 3
+CARD_REGIONS = [
+    {"top": 120, "left": 80, "width": 320, "height": 460},
+    {"top": 120, "left": 430, "width": 320, "height": 460},
+    {"top": 120, "left": 780, "width": 320, "height": 460},
+]
+
+# Region covering the boss modal's "Continue" button (adjust to your resolution)
+CONTINUE_REGION = {"top": 420, "left": 450, "width": 380, "height": 110}
+
+PRIORITY_LIST = [
+    "items",
+    "gold",
+    "xp",
+    # Additional options to be added as more screenshots are shared
+]
+
+IGNORED_MODIFIER_PATTERNS = [
+    r"\b\d+%\s*increased\s*max\s*hp\b",
+    r"\b\d+\s*shield\b",
+    r"\bincreased\s*max\s*hp\b",
+    r"\bshield\b",
+]
+
+SCAN_INTERVAL_SEC = 0.4
+CLICK_COOLDOWN_SEC = 1.0
+
+ocr = RapidOCR()
+mouse = Controller()
+running = True
+
+
+def on_press(key):
+    global running
+    if key == keyboard.Key.f8:
+        running = False
+        return False
+
+
+def grab_bgr(sct, region):
+    raw = np.array(sct.grab(region))
+    return cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+
+
+def run_ocr(bgr_img, scale=1.5):
+    scaled = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    result, _ = ocr(scaled)
+    return result or [], scale
+
+
+def find_continue_click_pos(bgr_img, region):
+    results, scale = run_ocr(bgr_img, scale=1.5)
+    for box, text, _ in results:
+        if "continue" in text.lower():
+            xs = [pt[0] / scale for pt in box]
+            ys = [pt[1] / scale for pt in box]
+            cx = region["left"] + int(sum(xs) / len(xs))
+            cy = region["top"] + int(sum(ys) / len(ys))
+            return cx, cy
+    return None
+
+
+def get_card_text(bgr_img):
+    results, _ = run_ocr(bgr_img, scale=1.5)
+    return " ".join(item[1].lower() for item in results)
+
+
+def clean_card_text(raw_text: str) -> str:
+    cleaned = raw_text.lower()
+    for pattern in IGNORED_MODIFIER_PATTERNS:
+        cleaned = re.sub(pattern, " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def choose_best_card(raw_card_texts):
+    cleaned_cards = [clean_card_text(t) for t in raw_card_texts]
+    for target in PRIORITY_LIST:
+        needle = target.lower()
+        matching_indices = [
+            idx for idx, text in enumerate(cleaned_cards)
+            if re.search(rf"\b{re.escape(needle)}\b", text)
+        ]
+        if matching_indices:
+            chosen_idx = random.choice(matching_indices)
+            return chosen_idx, target, len(matching_indices)
+    return None, None, 0
+
+
+def click_point(x, y):
+    mouse.position = (x, y)
+    mouse.click(Button.left, 1)
+
+
+def click_card_center(region):
+    cx = region["left"] + region["width"] // 2
+    cy = region["top"] + region["height"] // 2
+    click_point(cx, cy)
+
+
+def main():
+    listener = keyboard.Listener(on_press=on_press)
+    listener.start()
+
+    last_click = 0.0
+
+    with mss.mss() as sct:
+        while running:
+            now = time.monotonic()
+            if now - last_click >= CLICK_COOLDOWN_SEC:
+                # 1) Check for the boss "Continue" prompt first
+                cont_bgr = grab_bgr(sct, CONTINUE_REGION)
+                cont_pos = find_continue_click_pos(cont_bgr, CONTINUE_REGION)
+                if cont_pos is not None:
+                    print("Detected 'Continue' button -> clicking")
+                    click_point(*cont_pos)
+                    last_click = time.monotonic()
+                    time.sleep(SCAN_INTERVAL_SEC)
+                    continue
+
+                # 2) Otherwise evaluate the 3 option cards
+                card_texts = [get_card_text(grab_bgr(sct, reg)) for reg in CARD_REGIONS]
+                if any(len(t.strip()) > 0 for t in card_texts):
+                    best_idx, matched_rule, tie_count = choose_best_card(card_texts)
+                    if best_idx is not None:
+                        tie_note = f" (random pick from {tie_count} tied cards)" if tie_count > 1 else ""
+                        print(f"Matched '{matched_rule}' on Card {best_idx + 1}{tie_note}")
+                        click_card_center(CARD_REGIONS[best_idx])
+                        last_click = time.monotonic()
+
+            time.sleep(SCAN_INTERVAL_SEC)
+
+    listener.stop()
+
+
+if __name__ == "__main__":
+    main()
