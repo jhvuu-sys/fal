@@ -1,284 +1,432 @@
-import random
-import re
-import threading
-import time
-import tkinter as tk
-import cv2
-import mss
-import numpy as np
-from pynput import keyboard
-from pynput.mouse import Button, Controller
-from rapidocr_onnxruntime import RapidOCR
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
 
-# Replace these 3 boxes with the actual screen coordinates of Card 1, Card 2, and Card 3
-CARD_REGIONS = [
-    {"top": 120, "left": 80, "width": 320, "height": 460},
-    {"top": 120, "left": 430, "width": 320, "height": 460},
-    {"top": 120, "left": 780, "width": 320, "height": 460},
-]
+local player = Players.LocalPlayer
 
-# Region covering the boss modal's "Continue" button (adjust to your resolution)
-CONTINUE_REGION = {"top": 420, "left": 450, "width": 380, "height": 110}
-
-PRIORITY_LIST = [
+---------------------------------------------------------------------
+-- Configuration
+---------------------------------------------------------------------
+local PRIORITY_LIST = {
     "items",
     "gold",
     "xp",
-    # Additional options to be added as more screenshots are shared
-]
+    -- Add more options here as you share more screenshots
+}
 
-IGNORED_MODIFIER_PATTERNS = [
-    r"\b\d+%\s*increased\s*max\s*hp\b",
-    r"\b\d+\s*shield\b",
-    r"\bincreased\s*max\s*hp\b",
-    r"\bshield\b",
-]
+-- Enemy modifier patterns (case-insensitive Lua patterns) to ignore
+local IGNORED_MODIFIER_PATTERNS = {
+    "%d+%%%s*increased%s*max%s*hp",
+    "%d+%s*shield",
+    "increased%s*max%s*hp",
+    "shield",
+}
 
-DEFAULT_TOGGLE_KEY = keyboard.Key.f6
-SCAN_INTERVAL_SEC = 0.4
-CLICK_COOLDOWN_SEC = 1.0
+local DEFAULT_TOGGLE_KEY = Enum.KeyCode.F6
+local SCAN_INTERVAL = 0.4
+local CLICK_COOLDOWN = 1.0
+local DEBUG_PRINT_GUI = false -- Set to true in console if you need to inspect UI element names/text
 
-ocr = RapidOCR()
-mouse = Controller()
+---------------------------------------------------------------------
+-- State
+---------------------------------------------------------------------
+local macroEnabled = false
+local listeningForHotkey = false
+local toggleKey = DEFAULT_TOGGLE_KEY
+local lastActionTime = 0
+local lastScanTime = 0
+local refreshHotkeyUI -- set by UI builder
 
+---------------------------------------------------------------------
+-- Click & Text Helpers
+---------------------------------------------------------------------
+local function cleanText(str)
+    local cleaned = string.lower(tostring(str or ""))
+    for _, pattern in ipairs(IGNORED_MODIFIER_PATTERNS) do
+        cleaned = string.gsub(cleaned, pattern, " ")
+    end
+    cleaned = string.gsub(cleaned, "%s+", " ")
+    return string.match(cleaned, "^%s*(.-)%s*$") or ""
+end
 
-def format_key_name(key) -> str:
-    if isinstance(key, keyboard.Key):
-        return key.name.upper()
-    if isinstance(key, keyboard.KeyCode):
-        if key.char:
-            return key.char.upper()
-        if key.vk is not None:
-            return f"VK_{key.vk}"
-    return str(key).upper()
+local function clickGuiObject(guiObj)
+    if not guiObj or not guiObj:IsA("GuiObject") then return false end
 
+    -- Fire standard Roblox GUI connections first when available
+    if guiObj:IsA("TextButton") or guiObj:IsA("ImageButton") then
+        for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+            local sig = guiObj[sigName]
+            if sig and typeof(sig) == "RBXScriptSignal" and getconnections then
+                for _, conn in ipairs(getconnections(sig)) do
+                    pcall(function()
+                        conn:Fire()
+                    end)
+                end
+            end
+        end
+    end
 
-class MacroControllerUI:
-    def __init__(self, tk_root: tk.Tk):
-        self.root = tk_root
-        self.root.title("Card Macro")
-        self.root.geometry("260x145")
-        self.root.resizable(False, False)
-        self.root.attributes("-topmost", True)
-        self.root.configure(bg="#1e1e22")
+    -- Also move/click at the center of the GuiObject for games listening to input/mouse
+    local absPos = guiObj.AbsolutePosition
+    local absSize = guiObj.AbsoluteSize
+    local inset = GuiService:GetGuiInset()
+    local x = absPos.X + absSize.X * 0.5
+    local y = absPos.Y + absSize.Y * 0.5 + inset.Y
 
-        self.macro_enabled = False
-        self.listening_for_hotkey = False
-        self.toggle_key = DEFAULT_TOGGLE_KEY
-        self.stop_event = threading.Event()
+    if mousemoverel and mouse1click then
+        pcall(function()
+            mousemoverel(0, 0)
+        end)
+    end
+    if VirtualInputManager or game:GetService("VirtualInputManager") then
+        local vim = game:GetService("VirtualInputManager")
+        pcall(function()
+            vim:SendMouseMoveEvent(x, y, game)
+            task.wait(0.02)
+            vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+            task.wait(0.03)
+            vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+        end)
+    elseif mouse1click then
+        pcall(mouse1click)
+    end
 
-        self._build_ui()
+    return true
+end
 
-        self.worker_thread = threading.Thread(target=self._macro_loop, daemon=True)
-        self.worker_thread.start()
+local function getGuiRoots()
+    local roots = {}
+    local playerGui = player:FindFirstChildOfClass("PlayerGui")
+    if playerGui then
+        table.insert(roots, playerGui)
+    end
+    local ok, coreGui = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and coreGui then
+        table.insert(roots, coreGui)
+    end
+    return roots
+end
 
-        self.kb_listener = keyboard.Listener(on_press=self._on_key_press)
-        self.kb_listener.start()
+---------------------------------------------------------------------
+-- Boss "Continue" Detection
+---------------------------------------------------------------------
+local function findContinueButton()
+    for _, rootGui in ipairs(getGuiRoots()) do
+        for _, desc in ipairs(rootGui:GetDescendants()) do
+            if desc:IsA("GuiObject") and desc.Visible then
+                if desc:IsA("TextButton") or desc:IsA("TextLabel") then
+                    local txt = string.lower(tostring(desc.Text or ""))
+                    if string.find(txt, "continue", 1, true) then
+                        -- If a label sits inside a clickable button, prefer the clickable ancestor
+                        if desc:IsA("TextLabel") and desc.Parent and desc.Parent:IsA("GuiButton") then
+                            return desc.Parent
+                        end
+                        return desc
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
 
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+---------------------------------------------------------------------
+-- 3-Card Detection & Priority Selection
+---------------------------------------------------------------------
+local function collectCardCandidates()
+    local cards = {}
 
-    def _build_ui(self):
-        top_row = tk.Frame(self.root, bg="#1e1e22")
-        top_row.pack(fill="x", padx=14, pady=(14, 10))
+    for _, rootGui in ipairs(getGuiRoots()) do
+        for _, desc in ipairs(rootGui:GetDescendants()) do
+            -- Skip our own control panel
+            if desc.Name == "CardMacroControllerGui" or desc:FindFirstAncestor("CardMacroControllerGui") then
+                continue
+            end
 
-        self.status_canvas = tk.Canvas(
-            top_row, width=16, height=16, bg="#1e1e22", highlightthickness=0
-        )
-        self.status_canvas.pack(side="left", padx=(0, 8))
-        self.status_dot = self.status_canvas.create_oval(2, 2, 14, 14, fill="#e04848", outline="")
+            if desc:IsA("GuiObject") and desc.Visible then
+                -- Cards in horizontal pickers typically have a moderate/large card-like aspect ratio
+                -- and contain text labels/buttons inside them
+                local w, h = desc.AbsoluteSize.X, desc.AbsoluteSize.Y
+                if w >= 120 and h >= 150 and w <= 700 and h <= 900 then
+                    local parts = {}
+                    for _, child in ipairs(desc:GetDescendants()) do
+                        if child:IsA("TextLabel") or child:IsA("TextButton") then
+                            if child.Visible and child.Text and child.Text ~= "" then
+                                table.insert(parts, child.Text)
+                            end
+                        end
+                    end
 
-        self.status_label = tk.Label(
-            top_row,
-            text="Status: OFF",
-            fg="#ff6b6b",
-            bg="#1e1e22",
-            font=("Segoe UI", 11, "bold"),
-        )
-        self.status_label.pack(side="left")
+                    if #parts > 0 then
+                        local combinedRaw = table.concat(parts, " ")
+                        local cleaned = cleanText(combinedRaw)
+                        -- Avoid matching huge parent containers that wrap all 3 cards at once
+                        if string.find(cleaned, "danger") or string.find(cleaned, "reward")
+                            or string.find(cleaned, "items") or string.find(cleaned, "gold")
+                            or string.find(cleaned, "xp") or string.find(cleaned, "fight")
+                            or string.find(cleaned, "shop") or string.find(cleaned, "elite")
+                        then
+                            table.insert(cards, {
+                                object = desc,
+                                rawText = combinedRaw,
+                                cleanedText = cleaned,
+                                x = desc.AbsolutePosition.X,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
 
-        self.toggle_btn = tk.Button(
-            top_row,
-            text="Turn ON",
-            width=8,
-            bg="#2ea043",
-            fg="white",
-            activebackground="#3fb950",
-            activeforeground="white",
-            relief="flat",
-            font=("Segoe UI", 9, "bold"),
-            command=self.toggle_macro,
-        )
-        self.toggle_btn.pack(side="right")
+    -- Deduplicate nested containers that have the exact same cleaned text by keeping the smaller/inner card
+    local filtered = {}
+    for i, cardA in ipairs(cards) do
+        local isOuterDuplicate = false
+        for j, cardB in ipairs(cards) do
+            if i ~= j and cardA.cleanedText == cardB.cleanedText then
+                local areaA = cardA.object.AbsoluteSize.X * cardA.object.AbsoluteSize.Y
+                local areaB = cardB.object.AbsoluteSize.X * cardB.object.AbsoluteSize.Y
+                if areaA > areaB then
+                    isOuterDuplicate = true
+                    break
+                end
+            end
+        end
+        if not isOuterDuplicate then
+            table.insert(filtered, cardA)
+        end
+    end
 
-        hotkey_row = tk.Frame(self.root, bg="#1e1e22")
-        hotkey_row.pack(fill="x", padx=14, pady=(4, 12))
+    -- Sort left-to-right (Card 1, Card 2, Card 3)
+    table.sort(filtered, function(a, b)
+        return a.x < b.x
+    end)
 
-        self.hotkey_label = tk.Label(
-            hotkey_row,
-            text=f"Hotkey: {format_key_name(self.toggle_key)}",
-            fg="#d4d4d8",
-            bg="#1e1e22",
-            font=("Segoe UI", 10),
-        )
-        self.hotkey_label.pack(side="left")
+    return filtered
+end
 
-        self.rebind_btn = tk.Button(
-            hotkey_row,
-            text="Change Hotkey",
-            bg="#32323a",
-            fg="white",
-            activebackground="#454550",
-            activeforeground="white",
-            relief="flat",
-            font=("Segoe UI", 9),
-            command=self._start_hotkey_capture,
-        )
-        self.rebind_btn.pack(side="right")
+local function chooseBestCard(cards)
+    if #cards == 0 then return nil end
 
-        hint_label = tk.Label(
-            self.root,
-            text="Press hotkey anytime to toggle",
-            fg="#8e8e98",
-            bg="#1e1e22",
-            font=("Segoe UI", 8),
-        )
-        hint_label.pack(side="bottom", pady=(0, 10))
+    for _, priorityTerm in ipairs(PRIORITY_LIST) do
+        local needle = string.lower(priorityTerm)
+        local matched = {}
 
-    def set_macro_state(self, enabled: bool):
-        self.macro_enabled = enabled
-        if enabled:
-            self.status_canvas.itemconfig(self.status_dot, fill="#3fb950")
-            self.status_label.config(text="Status: ON", fg="#57d66d")
-            self.toggle_btn.config(text="Turn OFF", bg="#c93c37", activebackground="#e04848")
-        else:
-            self.status_canvas.itemconfig(self.status_dot, fill="#e04848")
-            self.status_label.config(text="Status: OFF", fg="#ff6b6b")
-            self.toggle_btn.config(text="Turn ON", bg="#2ea043", activebackground="#3fb950")
+        for idx, card in ipairs(cards) do
+            -- Whole-word style check in Lua patterns
+            local pattern = "%f[%a]" .. needle .. "%f[%A]"
+            if string.find(card.cleanedText, pattern) then
+                table.insert(matched, { index = idx, card = card })
+            end
+        end
 
-    def toggle_macro(self):
-        self.set_macro_state(not self.macro_enabled)
+        if #matched > 0 then
+            local pick = matched[math.random(1, #matched)]
+            return pick.card, pick.index, priorityTerm, #matched
+        end
+    end
 
-    def _start_hotkey_capture(self):
-        self.listening_for_hotkey = True
-        self.rebind_btn.config(text="Press key...", bg="#4a5568")
+    return nil
+end
 
-    def _finish_hotkey_capture(self, new_key):
-        self.listening_for_hotkey = False
-        self.toggle_key = new_key
-        self.hotkey_label.config(text=f"Hotkey: {format_key_name(self.toggle_key)}")
-        self.rebind_btn.config(text="Change Hotkey", bg="#32323a")
+---------------------------------------------------------------------
+-- Main Loop
+---------------------------------------------------------------------
+RunService.Heartbeat:Connect(function()
+    if not macroEnabled or listeningForHotkey then return end
 
-    def _on_key_press(self, key):
-        if self.stop_event.is_set():
-            return False
+    local now = os.clock()
+    if now - lastScanTime < SCAN_INTERVAL then return end
+    lastScanTime = now
 
-        if self.listening_for_hotkey:
-            if key == keyboard.Key.esc:
-                self.root.after(0, lambda: self._finish_hotkey_capture(self.toggle_key))
-            else:
-                self.root.after(0, lambda k=key: self._finish_hotkey_capture(k))
-            return
+    if now - lastActionTime < CLICK_COOLDOWN then return end
 
-        if key == self.toggle_key:
-            self.root.after(0, self.toggle_macro)
+    -- 1) Check for boss "Continue" button first
+    local continueBtn = findContinueButton()
+    if continueBtn then
+        lastActionTime = now
+        clickGuiObject(continueBtn)
+        return
+    end
 
-    def _grab_bgr(self, sct, region):
-        raw = np.array(sct.grab(region))
-        return cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+    -- 2) Otherwise evaluate visible option cards
+    local cards = collectCardCandidates()
+    if #cards > 0 then
+        if DEBUG_PRINT_GUI then
+            for i, c in ipairs(cards) do
+                print(string.format("[Card %d] cleaned='%s'", i, c.cleanedText))
+            end
+        end
 
-    def _run_ocr(self, bgr_img, scale=1.5):
-        scaled = cv2.resize(bgr_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        result, _ = ocr(scaled)
-        return result or [], scale
+        local chosenCard, slotIdx, ruleMatched, tieCount = chooseBestCard(cards)
+        if chosenCard then
+            lastActionTime = now
+            if DEBUG_PRINT_GUI then
+                print(string.format("Clicking Card %d (matched '%s', ties=%d)", slotIdx, ruleMatched, tieCount))
+            end
+            clickGuiObject(chosenCard.object)
+        end
+    end
+end)
 
-    def _find_continue_click_pos(self, bgr_img, region):
-        results, scale = self._run_ocr(bgr_img, scale=1.5)
-        for box, text, _ in results:
-            if "continue" in text.lower():
-                xs = [pt[0] / scale for pt in box]
-                ys = [pt[1] / scale for pt in box]
-                cx = region["left"] + int(sum(xs) / len(xs))
-                cy = region["top"] + int(sum(ys) / len(ys))
-                return cx, cy
-        return None
+---------------------------------------------------------------------
+-- Hotkey Listener
+---------------------------------------------------------------------
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if listeningForHotkey then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            listeningForHotkey = false
+            if input.KeyCode ~= Enum.KeyCode.Escape then
+                toggleKey = input.KeyCode
+            end
+            if refreshHotkeyUI then
+                refreshHotkeyUI()
+            end
+        end
+        return
+    end
 
-    def _get_card_text(self, bgr_img):
-        results, _ = self._run_ocr(bgr_img, scale=1.5)
-        return " ".join(item[1].lower() for item in results)
+    if not gameProcessed and input.KeyCode == toggleKey then
+        macroEnabled = not macroEnabled
+        if refreshHotkeyUI then
+            refreshHotkeyUI()
+        end
+    end
+end)
 
-    def _clean_card_text(self, raw_text: str) -> str:
-        cleaned = raw_text.lower()
-        for pattern in IGNORED_MODIFIER_PATTERNS:
-            cleaned = re.sub(pattern, " ", cleaned)
-        return re.sub(r"\s+", " ", cleaned).strip()
+---------------------------------------------------------------------
+-- Simple Control UI (Status Marker + On/Off Switch + Hotkey Rebind)
+---------------------------------------------------------------------
+local function createControlUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "CardMacroControllerGui"
+    screenGui.ResetOnSpawn = false
 
-    def _choose_best_card(self, raw_card_texts):
-        cleaned_cards = [self._clean_card_text(t) for t in raw_card_texts]
-        for target in PRIORITY_LIST:
-            needle = target.lower()
-            matching_indices = [
-                idx
-                for idx, text in enumerate(cleaned_cards)
-                if re.search(rf"\b{re.escape(needle)}\b", text)
-            ]
-            if matching_indices:
-                chosen_idx = random.choice(matching_indices)
-                return chosen_idx, target, len(matching_indices)
-        return None, None, 0
+    local parented = pcall(function()
+        screenGui.Parent = game:GetService("CoreGui")
+    end)
+    if not parented then
+        screenGui.Parent = player:WaitForChild("PlayerGui")
+    end
 
-    def _click_point(self, x, y):
-        mouse.position = (x, y)
-        mouse.click(Button.left, 1)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 250, 0, 118)
+    frame.Position = UDim2.new(0, 24, 0.5, -59)
+    frame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = screenGui
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
 
-    def _click_card_center(self, region):
-        cx = region["left"] + region["width"] // 2
-        cy = region["top"] + region["height"] // 2
-        self._click_point(cx, cy)
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.new(0, 12, 0, 12)
+    dot.Position = UDim2.new(0, 14, 0, 20)
+    dot.BackgroundColor3 = Color3.fromRGB(224, 72, 72)
+    dot.BorderSizePixel = 0
+    dot.Parent = frame
+    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
 
-    def _macro_loop(self):
-        last_click = 0.0
-        with mss.mss() as sct:
-            while not self.stop_event.is_set():
-                if not self.macro_enabled or self.listening_for_hotkey:
-                    time.sleep(0.1)
-                    continue
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Size = UDim2.new(0, 120, 0, 24)
+    statusLabel.Position = UDim2.new(0, 34, 0, 14)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Text = "Status: OFF"
+    statusLabel.TextColor3 = Color3.fromRGB(255, 107, 107)
+    statusLabel.Font = Enum.Font.GothamBold
+    statusLabel.TextSize = 13
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.Parent = frame
 
-                now = time.monotonic()
-                if now - last_click >= CLICK_COOLDOWN_SEC:
-                    cont_bgr = self._grab_bgr(sct, CONTINUE_REGION)
-                    cont_pos = self._find_continue_click_pos(cont_bgr, CONTINUE_REGION)
-                    if cont_pos is not None:
-                        print("Detected 'Continue' button -> clicking")
-                        self._click_point(*cont_pos)
-                        last_click = time.monotonic()
-                        time.sleep(SCAN_INTERVAL_SEC)
-                        continue
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.Size = UDim2.new(0, 76, 0, 26)
+    toggleBtn.Position = UDim2.new(1, -90, 0, 13)
+    toggleBtn.Text = "Turn ON"
+    toggleBtn.TextColor3 = Color3.new(1, 1, 1)
+    toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+    toggleBtn.BorderSizePixel = 0
+    toggleBtn.Font = Enum.Font.GothamBold
+    toggleBtn.TextSize = 12
+    toggleBtn.Parent = frame
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
 
-                    card_texts = [self._get_card_text(self._grab_bgr(sct, reg)) for reg in CARD_REGIONS]
-                    if any(len(t.strip()) > 0 for t in card_texts):
-                        best_idx, matched_rule, tie_count = self._choose_best_card(card_texts)
-                        if best_idx is not None:
-                            tie_note = (
-                                f" (random pick from {tie_count} tied cards)" if tie_count > 1 else ""
-                            )
-                            print(f"Matched '{matched_rule}' on Card {best_idx + 1}{tie_note}")
-                            self._click_card_center(CARD_REGIONS[best_idx])
-                            last_click = time.monotonic()
+    local hotkeyLabel = Instance.new("TextLabel")
+    hotkeyLabel.Size = UDim2.new(0, 125, 0, 24)
+    hotkeyLabel.Position = UDim2.new(0, 14, 0, 52)
+    hotkeyLabel.BackgroundTransparency = 1
+    hotkeyLabel.Text = "Hotkey: " .. toggleKey.Name
+    hotkeyLabel.TextColor3 = Color3.fromRGB(215, 215, 222)
+    hotkeyLabel.Font = Enum.Font.GothamMedium
+    hotkeyLabel.TextSize = 12
+    hotkeyLabel.TextXAlignment = Enum.TextXAlignment.Left
+    hotkeyLabel.Parent = frame
 
-                time.sleep(SCAN_INTERVAL_SEC)
+    local rebindBtn = Instance.new("TextButton")
+    rebindBtn.Size = UDim2.new(0, 106, 0, 26)
+    rebindBtn.Position = UDim2.new(1, -120, 0, 51)
+    rebindBtn.Text = "Change Hotkey"
+    rebindBtn.TextColor3 = Color3.new(1, 1, 1)
+    rebindBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 60)
+    rebindBtn.BorderSizePixel = 0
+    rebindBtn.Font = Enum.Font.GothamBold
+    rebindBtn.TextSize = 11
+    rebindBtn.Parent = frame
+    Instance.new("UICorner", rebindBtn).CornerRadius = UDim.new(0, 6)
 
-    def _on_close(self):
-        self.stop_event.set()
-        if self.kb_listener:
-            self.kb_listener.stop()
-        self.root.destroy()
+    local hintLabel = Instance.new("TextLabel")
+    hintLabel.Size = UDim2.new(1, -28, 0, 18)
+    hintLabel.Position = UDim2.new(0, 14, 1, -24)
+    hintLabel.BackgroundTransparency = 1
+    hintLabel.Text = "Press hotkey anytime to toggle"
+    hintLabel.TextColor3 = Color3.fromRGB(142, 142, 152)
+    hintLabel.Font = Enum.Font.Gotham
+    hintLabel.TextSize = 10
+    hintLabel.TextXAlignment = Enum.TextXAlignment.Left
+    hintLabel.Parent = frame
 
+    refreshHotkeyUI = function()
+        hotkeyLabel.Text = "Hotkey: " .. toggleKey.Name
+        if macroEnabled then
+            dot.BackgroundColor3 = Color3.fromRGB(63, 185, 80)
+            statusLabel.Text = "Status: ON"
+            statusLabel.TextColor3 = Color3.fromRGB(87, 214, 109)
+            toggleBtn.Text = "Turn OFF"
+            toggleBtn.BackgroundColor3 = Color3.fromRGB(201, 60, 55)
+        else
+            dot.BackgroundColor3 = Color3.fromRGB(224, 72, 72)
+            statusLabel.Text = "Status: OFF"
+            statusLabel.TextColor3 = Color3.fromRGB(255, 107, 107)
+            toggleBtn.Text = "Turn ON"
+            toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+        end
+    end
 
-def main():
-    tk_root = tk.Tk()
-    MacroControllerUI(tk_root)
-    tk_root.mainloop()
+    toggleBtn.Activated:Connect(function()
+        macroEnabled = not macroEnabled
+        refreshHotkeyUI()
+    end)
 
+    rebindBtn.Activated:Connect(function()
+        listeningForHotkey = true
+        rebindBtn.Text = "Press key..."
+        rebindBtn.BackgroundColor3 = Color3.fromRGB(74, 85, 104)
+    end)
 
-if __name__ == "__main__":
-    main()
+    -- Restore button label after rebind finishes
+    local origRefresh = refreshHotkeyUI
+    refreshHotkeyUI = function()
+        origRefresh()
+        if not listeningForHotkey then
+            rebindBtn.Text = "Change Hotkey"
+            rebindBtn.BackgroundColor3 = Color3.fromRGB(52, 52, 60)
+        end
+    end
+
+    refreshHotkeyUI()
+end
+
+createControlUI()
